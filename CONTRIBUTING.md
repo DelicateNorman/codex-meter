@@ -4,6 +4,8 @@ Codex Meter targets Linux, macOS, and native Windows. The current implementation
 uses Rust 1.85 or newer. The frozen Python v0.15 reference lives on the
 `legacy-python-v0.15` branch instead of being duplicated on `main`. Bug reports,
 privacy reviews, documentation fixes, and focused pull requests are welcome.
+Maintainers moving development to macOS should start with the repository
+handoff and validation checklist in [`codex.md`](codex.md).
 
 ## Development setup
 
