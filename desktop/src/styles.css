@@ -70,6 +70,7 @@ body::after { width: 360px; height: 360px; left: 18%; bottom: -250px; background
 }
 
 .traffic-space { height: 54px; flex: 0 0 auto; }
+.traffic-space.windows { height: 12px; }
 .brand { display: flex; align-items: center; gap: 11px; padding: 8px 10px 27px; }
 .brand-mark {
   position: relative;

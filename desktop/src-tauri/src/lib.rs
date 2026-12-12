@@ -109,7 +109,7 @@ async fn refresh_all(app: AppHandle, force: bool) -> CommandResult<RefreshOutcom
             &app,
             RefreshProgress {
                 phase: "local",
-                message: "Scanning changed Rollout files on this Mac…".into(),
+                message: "Scanning changed Rollout files on this computer…".into(),
                 host: None,
                 completed_files: None,
                 total_files: None,

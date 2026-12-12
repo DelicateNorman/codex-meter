@@ -404,9 +404,10 @@ fn dispatch(args: Args) -> Result<()> {
         let catalog =
             crate::pricing::update_catalog(&home.join("pricing.json"), Duration::from_secs(15))?;
         println!(
-            "Updated pricing catalog to {} ({} entries)",
+            "Updated pricing catalog to {} ({} entries)\n{}",
             catalog.catalog_version,
-            catalog.entries.len()
+            catalog.entries.len(),
+            catalog.source
         );
         return Ok(());
     }
@@ -1370,12 +1371,16 @@ fn print_pricing(catalog: &PricingCatalog) {
     );
     for item in &catalog.entries {
         println!(
-            "{:<22} {:<22} {:>9.3} {:>9.3} {:>9.3} {:>9.3}  {}",
+            "{:<22} {:<22} {:>9.3} {:>9.3} {:>9} {:>9.3}  {}",
             item.model,
             item.effective_from,
             item.input_per_million,
             item.cached_input_per_million,
-            item.cache_write_per_million,
+            if item.cache_write_priced {
+                format!("{:.3}", item.cache_write_per_million)
+            } else {
+                "N/A".into()
+            },
             item.output_per_million,
             item.version
         );

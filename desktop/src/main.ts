@@ -2,6 +2,9 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import "./styles.css";
 
+const isWindows = navigator.userAgent.includes("Windows");
+const computerName = isWindows ? "This PC" : "This Mac";
+
 declare global {
   interface Window {
     __CODEX_METER_TEST__?: {
@@ -286,7 +289,7 @@ function shell(): string {
   return `
     <div class="app-shell">
       <aside class="sidebar" data-tauri-drag-region>
-        <div class="traffic-space" data-tauri-drag-region></div>
+        <div class="traffic-space${isWindows ? " windows" : ""}" data-tauri-drag-region></div>
         <div class="brand" data-tauri-drag-region>
           <div class="brand-mark"><span></span><span></span><span></span></div>
           <div><strong>Codex Meter</strong><small>Usage at a glance</small></div>
@@ -310,7 +313,7 @@ function shell(): string {
             <h1>${pageTitle}</h1>
           </div>
           <div class="topbar-actions">
-            <div class="source-pill"><span></span><div><strong>${state.snapshot ? escapeHtml(state.snapshot.ownerUsername) : "Local user"}</strong><small>${state.snapshot?.remoteCount ? `This Mac + ${state.snapshot.remoteCount} remote` : "This Mac"}</small></div></div>
+            <div class="source-pill"><span></span><div><strong>${state.snapshot ? escapeHtml(state.snapshot.ownerUsername) : "Local user"}</strong><small>${state.snapshot?.remoteCount ? `${computerName} + ${state.snapshot.remoteCount} remote` : computerName}</small></div></div>
             <button class="icon-button refresh-button ${state.busy ? "spinning" : ""}" title="Refresh usage" aria-label="Refresh usage" ${state.busy ? "disabled" : ""}>${icons.refresh}</button>
           </div>
         </header>
@@ -515,7 +518,7 @@ function settingsView(): string {
         <button type="submit">Save account settings</button>
       </form>
     </article>
-    <article class="panel settings-card remote-card"><div class="panel-title"><div><h2>Remote servers</h2><p>SSH aliases whose metadata is shown on this Mac</p></div></div>
+    <article class="panel settings-card remote-card"><div class="panel-title"><div><h2>Remote servers</h2><p>SSH aliases whose metadata is shown on ${isWindows ? "this PC" : "this Mac"}</p></div></div>
       <div class="remote-list">${settings.remoteHosts.length ? settings.remoteHosts.map(host => {
         const source = settings.remoteSources.find(item => item.host === host);
         const detail = source?.lastErrorKind ? `Needs attention · ${source.lastErrorKind}` : source?.lastSuccessAt ? `${source.discoveredFiles} files · synced ${dateLabel(source.lastSuccessAt)}` : "Not synced yet";
@@ -739,7 +742,7 @@ await listen<RefreshProgress>("refresh-progress", event => {
 });
 
 window.addEventListener("keydown", event => {
-  if (!event.metaKey || event.altKey || event.ctrlKey) return;
+  if (event.altKey || (isWindows ? !event.ctrlKey || event.metaKey : !event.metaKey || event.ctrlKey)) return;
   if (event.key.toLowerCase() === "r") {
     event.preventDefault();
     void refreshAll();
