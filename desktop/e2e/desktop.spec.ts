@@ -67,7 +67,12 @@ async function installMockBridge(page: Page): Promise<void> {
   });
 }
 
-async function openReady(page: Page): Promise<void> {
+async function openReady(page: Page, windows = false): Promise<void> {
+  if (!windows) {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Macintosh)" });
+    });
+  }
   await installMockBridge(page);
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Weekly allowance" })).toBeVisible();
@@ -88,6 +93,18 @@ test("desktop navigation, filters, shortcuts, and account opt-in", async ({ page
   await page.getByLabel("Label for new sessions").fill("Work");
   await page.getByRole("button", { name: "Save account settings" }).click();
   await expect(page.getByText("Account labels enabled for new sessions")).toBeVisible();
+});
+
+test("Windows uses Ctrl shortcuts and PC labels", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+  });
+  await openReady(page, true);
+  await expect(page.getByText("This PC + 1 remote")).toBeVisible();
+  await page.keyboard.press("Control+3");
+  await expect(page.getByRole("heading", { name: "Network observations" })).toBeVisible();
+  await page.keyboard.press("Control+,");
+  await expect(page.getByText("SSH aliases whose metadata is shown on this PC")).toBeVisible();
 });
 
 for (const colorScheme of ["light", "dark"] as const) {

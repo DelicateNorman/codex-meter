@@ -482,11 +482,11 @@ impl MeterService {
             &self.home.join("pricing.json"),
             std::time::Duration::from_secs(15),
         )?;
-        let storage = self.open_storage()?;
-        storage.sync_pricing(&catalog)?;
-        storage.backfill_unpriced_calls(&catalog)?;
+        let mut service = self.clone();
+        service.catalog = catalog.clone();
+        let storage = service.open_storage()?;
         storage.close()?;
-        Ok(catalog.catalog_version)
+        Ok(format!("{} — {}", catalog.catalog_version, catalog.source))
     }
 
     pub fn update_account_tracking(

@@ -10,14 +10,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::models::TokenUsage;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[path = "pricing_sources.rs"]
+mod sources;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Price {
     pub model: String,
     pub provider: String,
@@ -26,6 +29,8 @@ pub struct Price {
     pub input_per_million: f64,
     pub cached_input_per_million: f64,
     pub cache_write_per_million: f64,
+    #[serde(default = "yes")]
+    pub cache_write_priced: bool,
     pub output_per_million: f64,
     pub long_context_threshold: Option<i64>,
     #[serde(default = "one")]
@@ -36,6 +41,10 @@ pub struct Price {
 
 const fn one() -> f64 {
     1.0
+}
+
+const fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +69,10 @@ pub struct ResolvedPrice<'a> {
 }
 
 impl ResolvedPrice<'_> {
+    pub fn supports_usage(&self, usage: TokenUsage) -> bool {
+        usage.cache_write_tokens == 0 || self.price.cache_write_priced
+    }
+
     pub fn version(&self) -> String {
         if self.historical_estimate {
             format!("{}:historical-estimate", self.price.version)
@@ -77,7 +90,7 @@ pub struct PricingCatalog {
     pub source: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct PriceFile {
     #[serde(default)]
     catalog_version: String,
@@ -129,10 +142,17 @@ impl PricingCatalog {
         };
         let bundled_latest = latest_effective(&bundled.entries);
         let local_latest = latest_effective(&local.entries);
-        if local_latest < bundled_latest {
-            return Ok(bundled);
-        }
+        let local_is_stale = local_latest < bundled_latest;
         for entry in local.entries {
+            if local_is_stale
+                && bundled.entries.iter().any(|existing| {
+                    existing.model == entry.model
+                        && existing.provider == entry.provider
+                        && existing.effective_from == entry.effective_from
+                })
+            {
+                continue;
+            }
             bundled.entries.retain(|existing| {
                 !(existing.model == entry.model
                     && existing.provider == entry.provider
@@ -140,7 +160,7 @@ impl PricingCatalog {
             });
             bundled.entries.push(entry);
         }
-        if !local.catalog_version.is_empty() {
+        if !local_is_stale && !local.catalog_version.is_empty() {
             bundled.catalog_version = local.catalog_version;
             bundled.currency = local.currency;
             bundled.source = local.source;
@@ -306,22 +326,61 @@ fn latest_effective(entries: &[Price]) -> Option<DateTime<FixedOffset>> {
 }
 
 pub fn update_catalog(path: &Path, timeout: Duration) -> Result<PricingCatalog> {
-    let body = https_get(UPDATE_HOST, UPDATE_PATH, timeout).context("download pricing catalog")?;
-    let checksum =
-        https_get(UPDATE_HOST, CHECKSUM_PATH, timeout).context("download pricing checksum")?;
-    verify_checksum(&body, &checksum)?;
-    let text = std::str::from_utf8(&body).context("pricing catalog is not UTF-8")?;
-    let catalog = PricingCatalog::from_json(text)?;
+    let mut catalog = PricingCatalog::load_with_bundled(path)?;
+    let upstream = (|| -> Result<PricingCatalog> {
+        let body = https_get(UPDATE_HOST, UPDATE_PATH, timeout)?;
+        let checksum = https_get(UPDATE_HOST, CHECKSUM_PATH, timeout)?;
+        verify_checksum(&body, &checksum)?;
+        let text = std::str::from_utf8(&body).context("pricing catalog is not UTF-8")?;
+        PricingCatalog::from_json(text)
+    })();
+    let upstream_status = match upstream {
+        Ok(upstream) => {
+            for entry in upstream.entries {
+                if !catalog.entries.iter().any(|old| {
+                    old.model == entry.model
+                        && old.provider == entry.provider
+                        && old.effective_from == entry.effective_from
+                }) {
+                    catalog.entries.push(entry);
+                }
+            }
+            "project catalog: verified".to_owned()
+        }
+        Err(error) => format!("project catalog: update failed ({error:#})"),
+    };
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let report = sources::fetch(timeout, &now);
+    if report.entries.is_empty() {
+        bail!(
+            "no official pricing sources yielded supported rates: {}",
+            report.summary
+        );
+    }
+    for entry in report.entries {
+        let unchanged = catalog
+            .resolve(Some(&entry.model), Some(&entry.provider), None)
+            .is_some_and(|old| sources::same_rates(old, &entry));
+        if !unchanged {
+            catalog.entries.push(entry);
+        }
+    }
+    catalog.catalog_version = format!("official-check-{now}");
+    catalog.source = format!("{upstream_status}; {}", report.summary);
+    catalog.validate()?;
+    let body = serde_json::to_vec_pretty(&PriceFile {
+        catalog_version: catalog.catalog_version.clone(),
+        currency: catalog.currency.clone(),
+        source: catalog.source.clone(),
+        prices: catalog.entries.clone(),
+    })?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let staged = path.with_extension("json.next");
-    fs::write(&staged, &body)
-        .with_context(|| format!("stage pricing catalog {}", staged.display()))?;
-    fs::rename(&staged, path).or_else(|_| {
-        fs::copy(&staged, path)?;
-        fs::remove_file(&staged)
-    })?;
+    let parent = path.parent().context("pricing catalog has no parent")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(&body)?;
+    staged.persist(path).context("replace pricing catalog")?;
     Ok(catalog)
 }
 
@@ -359,15 +418,19 @@ fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>> {
     let mut stream = StreamOwned::new(connection, address);
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: codex-meter/{}\r\nAccept: application/json,text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: codex-meter/{}\r\nAccept: text/markdown,application/json,text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     )?;
     stream.flush()?;
     let mut response = Vec::new();
-    stream
-        .take(1_048_577)
-        .read_to_end(&mut response)
-        .context("read pricing response")?;
+    if let Err(error) = stream.take(1_048_577).read_to_end(&mut response) {
+        if error.kind() != std::io::ErrorKind::UnexpectedEof
+            || !has_http_framing(&response)
+            || parse_http_response(&response).is_err()
+        {
+            return Err(error).context("read pricing response");
+        }
+    }
     if response.len() > 1_048_576 {
         bail!("pricing response exceeded 1 MiB");
     }
@@ -390,14 +453,40 @@ fn parse_http_response(response: &[u8]) -> Result<Vec<u8>> {
         bail!("pricing server returned HTTP {status}");
     }
     let body = &response[header_end + 4..];
-    if headers
-        .lines()
-        .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
+    if header_value(headers, "transfer-encoding")
+        .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
     {
         decode_chunked(body)
     } else {
+        if let Some(length) = header_value(headers, "content-length") {
+            let length = length
+                .parse::<usize>()
+                .context("invalid pricing content length")?;
+            if body.len() != length {
+                bail!("truncated pricing response");
+            }
+        }
         Ok(body.to_vec())
     }
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.trim()))
+}
+
+fn has_http_framing(response: &[u8]) -> bool {
+    let Some(end) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(headers) = std::str::from_utf8(&response[..end]) else {
+        return false;
+    };
+    header_value(headers, "content-length").is_some()
+        || header_value(headers, "transfer-encoding")
+            .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
 }
 
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>> {
@@ -415,13 +504,19 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>> {
             .context("invalid chunk size in pricing response")?;
         body = &body[line_end + 2..];
         if size == 0 {
+            if !body.starts_with(b"\r\n") && !body.windows(4).any(|w| w == b"\r\n\r\n") {
+                bail!("truncated chunked pricing response");
+            }
             break;
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+        let Some(end) = size.checked_add(2) else {
+            bail!("invalid chunk size in pricing response");
+        };
+        if body.len() < end || &body[size..end] != b"\r\n" {
             bail!("truncated chunked pricing response");
         }
         decoded.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
+        body = &body[end..];
     }
     Ok(decoded)
 }
@@ -507,6 +602,15 @@ mod tests {
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n3\r\n123\r\n0\r\n\r\n";
         assert_eq!(parse_http_response(response).unwrap(), b"test123");
         assert!(parse_http_response(b"HTTP/1.1 500 Nope\r\n\r\n").is_err());
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc").is_err());
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+                .is_err()
+        );
+        assert!(has_http_framing(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"
+        ));
+        assert!(!has_http_framing(b"HTTP/1.1 200 OK\r\n\r\nabc"));
     }
 
     #[test]
@@ -542,5 +646,34 @@ mod tests {
         assert_eq!(current.version, "openai-2026-08-12");
         assert_eq!(catalog.catalog_version, "openai-2026-08-14");
         assert_ne!(catalog.source, "custom");
+    }
+
+    #[test]
+    fn stale_local_catalog_retains_unique_model_prices() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pricing.json");
+        fs::write(
+            &path,
+            r#"{
+              "catalog_version":"old","currency":"USD","source":"custom",
+              "prices":[{
+                "model":"grok-4","provider":"xai",
+                "effective_from":"2026-01-01T00:00:00Z","version":"old",
+                "input_per_million":2.0,"cached_input_per_million":0.5,
+                "cache_write_per_million":0.0,"cache_write_priced":false,
+                "output_per_million":6.0,"long_context_threshold":null
+              }]
+            }"#,
+        )
+        .unwrap();
+        let catalog = PricingCatalog::load_with_bundled(&path).unwrap();
+        let resolved = catalog
+            .resolve_for_estimate(Some("grok-4"), Some("xai"), None)
+            .unwrap();
+        assert!(resolved.supports_usage(TokenUsage::default()));
+        assert!(!resolved.supports_usage(TokenUsage {
+            cache_write_tokens: 1,
+            ..Default::default()
+        }));
     }
 }

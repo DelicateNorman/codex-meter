@@ -1,4 +1,4 @@
-name: macOS desktop
+name: Desktop
 
 on:
   push:
@@ -7,6 +7,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "src/**"
+      - "codex_meter/migrations/**"
       - "desktop/**"
       - ".github/workflows/desktop.yml"
   pull_request:
@@ -14,6 +15,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "src/**"
+      - "codex_meter/migrations/**"
       - "desktop/**"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:
@@ -104,3 +106,28 @@ jobs:
             desktop/src-tauri/target/release/bundle/macos/*.app
             desktop/src-tauri/target/release/bundle/dmg/*.dmg
           if-no-files-found: error
+
+  windows-build:
+    name: Windows desktop
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Build Windows desktop application
+        working-directory: desktop
+        run: npm run tauri -- build --no-bundle
+      - name: Check desktop Rust bridge
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings

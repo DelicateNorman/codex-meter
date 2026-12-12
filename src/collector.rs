@@ -155,7 +155,10 @@ impl<'a> SessionCollector<'a> {
             }
 
             if line_type == Some("turn_context") {
-                let context = parse_context(payload);
+                let mut context = parse_context(payload);
+                if context.provider.is_none() {
+                    context.provider = meta.as_ref().and_then(|meta| meta.model_provider.clone());
+                }
                 let turn_id = context.turn_id.clone().or_else(|| active_turn.clone());
                 if let Some(turn_id) = turn_id {
                     active_turn = Some(turn_id.clone());
@@ -417,11 +420,14 @@ impl<'a> SessionCollector<'a> {
             .join("|")
         });
         let event_fingerprint = format!("{:x}", Sha256::digest(fingerprint_value.as_bytes()));
-        let resolved_price = self.pricing.resolve_for_estimate(
-            context.model.as_deref(),
-            Some(provider),
-            timestamp.as_deref(),
-        );
+        let resolved_price = self
+            .pricing
+            .resolve_for_estimate(
+                context.model.as_deref(),
+                Some(provider),
+                timestamp.as_deref(),
+            )
+            .filter(|resolved| resolved.supports_usage(usage));
         let historical_price_estimate =
             resolved_price.is_some_and(|resolution| resolution.historical_estimate);
         let cost = resolved_price.map(|resolution| self.pricing.calculate(usage, resolution.price));
@@ -798,6 +804,43 @@ mod tests {
         assert_eq!(parsed.llm_calls.len(), 1);
         assert_eq!(parsed.duplicate_usage_events, 1);
         assert!(!format!("{parsed:?}").contains(secret));
+    }
+
+    #[test]
+    fn prices_calls_with_session_provider_unless_turn_overrides_it() {
+        let catalog = PricingCatalog::from_json(
+            r#"{"catalog_version":"test","currency":"USD","source":"test","prices":[{
+                "model":"grok-4","provider":"xai","effective_from":"2026-01-01T00:00:00Z",
+                "version":"test","input_per_million":2.0,"cached_input_per_million":0.5,
+                "cache_write_per_million":0.0,"output_per_million":6.0
+            }]}"#,
+        )
+        .unwrap();
+        let events = [
+            json!({"type":"session_meta","payload":{"id":"thread","model_provider":"xai"}}),
+            json!({"type":"turn_context","payload":{"turn_id":"one","model":"grok-4"}}),
+            json!({"timestamp":"2026-08-12T01:00:00Z","type":"event_msg","payload":{
+                "type":"raw_response_completed","turn_id":"one","response_id":"one",
+                "token_usage":{"input_tokens":100,"total_tokens":100}
+            }}),
+            json!({"type":"turn_context","payload":{"turn_id":"two","model":"grok-4","provider":"openai"}}),
+            json!({"timestamp":"2026-08-12T01:00:01Z","type":"event_msg","payload":{
+                "type":"raw_response_completed","turn_id":"two","response_id":"two",
+                "token_usage":{"input_tokens":100,"total_tokens":100}
+            }}),
+        ];
+        let input = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = SessionCollector::new(&catalog)
+            .collect_reader(Cursor::new(input), "memory://providers")
+            .unwrap();
+        assert_eq!(parsed.llm_calls[0].provider.as_deref(), Some("xai"));
+        assert!(parsed.llm_calls[0].cost_usd.is_some());
+        assert_eq!(parsed.llm_calls[1].provider.as_deref(), Some("openai"));
+        assert!(parsed.llm_calls[1].cost_usd.is_none());
     }
 
     #[test]

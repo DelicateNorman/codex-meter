@@ -413,21 +413,15 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"use
     #[test]
     fn reads_quota_through_a_windows_cmd_shim() {
         let directory = tempfile::tempdir().unwrap();
-        let responder = directory.path().join("quota_responder.py");
-        std::fs::write(
-            &responder,
-            r#"import json
-import sys
-for _ in range(3):
-    sys.stdin.readline()
-print(json.dumps({"id": 2, "result": {"rateLimits": {"limitId": "codex", "primary": {"windowDurationMins": 10080, "usedPercent": 37}}}}), flush=True)
-"#,
-        )
-        .unwrap();
         let shim = directory.path().join("codex.cmd");
         std::fs::write(
             &shim,
-            format!("@echo off\r\npython \"{}\" %*\r\n", responder.display()),
+            concat!(
+                "@echo off\r\n",
+                "echo {\"id\":2,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",",
+                "\"primary\":{\"windowDurationMins\":10080,\"usedPercent\":37}}}}\r\n",
+                "ping -n 2 127.0.0.1 >nul\r\n"
+            ),
         )
         .unwrap();
         let command = vec![
@@ -435,10 +429,6 @@ print(json.dumps({"id": 2, "result": {"rateLimits": {"limitId": "codex", "primar
             OsString::from("app-server"),
             OsString::from("--stdio"),
         ];
-        // Windows runners occasionally spend several seconds starting the
-        // Python process behind the `.cmd` shim. Keep the product timeout
-        // unchanged while giving this cross-process compatibility test room
-        // for a cold interpreter launch.
         let quotas = read_weekly_quotas(&command, Duration::from_secs(20)).unwrap();
         assert_eq!(quotas.len(), 1);
         assert_eq!(quotas[0].used_percent, 37);

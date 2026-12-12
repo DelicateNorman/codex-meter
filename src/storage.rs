@@ -38,6 +38,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "004",
         include_str!("../codex_meter/migrations/004_remote_source_status.sql"),
     ),
+    (
+        "005",
+        include_str!("../codex_meter/migrations/005_pricing_write_coverage.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,8 +433,8 @@ impl Storage {
                     cached_input_per_million, cache_write_per_million,
                     output_per_million, long_context_threshold,
                     long_context_input_multiplier, long_context_output_multiplier,
-                    pricing_version
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"#,
+                    pricing_version, cache_write_priced
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"#,
                 params![
                     price.model,
                     price.provider,
@@ -443,6 +447,7 @@ impl Storage {
                     price.long_context_input_multiplier,
                     price.long_context_output_multiplier,
                     price.version,
+                    price.cache_write_priced,
                 ],
             )?;
         }
@@ -496,8 +501,9 @@ impl Storage {
         let transaction = self.connection.unchecked_transaction()?;
         for call in pending {
             let model = call.actual_model.as_deref().or(call.model.as_deref());
-            let Some(resolved) =
-                catalog.resolve_for_estimate(model, call.provider.as_deref(), call.at.as_deref())
+            let Some(resolved) = catalog
+                .resolve_for_estimate(model, call.provider.as_deref(), call.at.as_deref())
+                .filter(|resolved| resolved.supports_usage(call.usage))
             else {
                 stats.still_unpriced_calls += 1;
                 continue;
@@ -2367,6 +2373,55 @@ mod tests {
     use super::*;
     use crate::{collector::SessionCollector, pricing::PricingCatalog};
 
+    #[test]
+    fn pricing_write_coverage_migration_preserves_existing_snapshots() {
+        let temp = tempdir().unwrap();
+        let storage =
+            Storage::with_identity(temp.path().join("meter.db"), Some(501), "tester", None)
+                .unwrap();
+        for (version, sql) in &MIGRATIONS[..4] {
+            storage.connection.execute_batch(sql).unwrap();
+            storage
+                .connection
+                .execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?1)",
+                    [version],
+                )
+                .unwrap();
+        }
+        let old = PricingCatalog::bundled().unwrap();
+        let price = &old.entries[0];
+        storage.connection.execute(
+            "INSERT INTO pricing_snapshots(model,provider,effective_from,input_per_million,cached_input_per_million,cache_write_per_million,output_per_million,long_context_threshold,long_context_input_multiplier,long_context_output_multiplier,pricing_version) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![price.model, price.provider, price.effective_from, price.input_per_million, price.cached_input_per_million, price.cache_write_per_million, price.output_per_million, price.long_context_threshold, price.long_context_input_multiplier, price.long_context_output_multiplier, price.version],
+        ).unwrap();
+        storage.migrate().unwrap();
+        let existing: i64 = storage
+            .connection
+            .query_row(
+                "SELECT cache_write_priced FROM pricing_snapshots WHERE model=?1",
+                [&price.model],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(existing, 1);
+        let mut new_price = price.clone();
+        new_price.model = "grok-test".into();
+        new_price.cache_write_priced = false;
+        storage
+            .sync_pricing(&PricingCatalog::new(vec![new_price]))
+            .unwrap();
+        let available: i64 = storage
+            .connection
+            .query_row(
+                "SELECT cache_write_priced FROM pricing_snapshots WHERE model='grok-test'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(available, 0);
+    }
+
     fn fixture(thread: &str, turn: &str, timestamp: &str) -> String {
         format!(
             "{{\"timestamp\":\"{timestamp}\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{thread}\",\"cwd\":\"/work/project-a\"}}}}\n{{\"timestamp\":\"{timestamp}\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"{turn}\",\"model\":\"gpt-5.6-sol\",\"effort\":\"high\"}}}}\n{{\"timestamp\":\"{timestamp}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":100,\"cached_input_tokens\":80,\"output_tokens\":10,\"total_tokens\":110}},\"last_token_usage\":{{\"input_tokens\":100,\"cached_input_tokens\":80,\"output_tokens\":10,\"total_tokens\":110}}}}}}}}\n"
@@ -2545,9 +2600,31 @@ mod tests {
             })
             .unwrap();
         let all_time = storage.overview_range(UsageFilter::default()).unwrap();
+        let day = chrono::DateTime::parse_from_rfc3339("2026-08-12T01:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .date_naive();
+        let day_text = day.to_string();
+        let week_start = (day - chrono::Duration::days(6)).to_string();
+        let day_total = storage
+            .overview_range(UsageFilter {
+                from_date: Some(&day_text),
+                to_date: Some(&day_text),
+                ..UsageFilter::default()
+            })
+            .unwrap();
+        let week_total = storage
+            .overview_range(UsageFilter {
+                from_date: Some(&week_start),
+                to_date: Some(&day_text),
+                ..UsageFilter::default()
+            })
+            .unwrap();
 
         assert_eq!((month.calls, month.total_tokens), (1, 110));
         assert_eq!((all_time.calls, all_time.total_tokens), (2, 220));
+        assert_eq!(day_total.cost_usd, month.cost_usd);
+        assert_eq!(week_total.cost_usd, month.cost_usd);
         assert!(all_time.cost_usd.unwrap() > month.cost_usd.unwrap());
         assert_eq!(all_time.historical_price_estimate_calls, 1);
     }
@@ -2582,6 +2659,12 @@ mod tests {
 
     #[test]
     fn live_and_observability_paths_round_trip_through_all_primary_queries() {
+        let local_day = chrono::DateTime::parse_from_rfc3339("2026-08-12T01:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .date_naive();
+        let day = local_day.to_string();
+        let next_day = local_day.succ_opt().unwrap().to_string();
         let temp = tempdir().unwrap();
         let storage =
             Storage::with_identity(temp.path().join("meter.db"), Some(501), "tester", None)
@@ -2766,13 +2849,7 @@ mod tests {
             "Unassigned"
         );
         assert_eq!(storage.claim_unassigned_account("work").unwrap(), 1);
-        assert_eq!(
-            storage
-                .provider_breakdown(Some("2026-08-12"))
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(storage.provider_breakdown(Some(&day)).unwrap().len(), 1);
         assert_eq!(storage.agent_breakdown(None).unwrap().len(), 1);
         assert_eq!(
             storage
@@ -2812,8 +2889,8 @@ mod tests {
                 .recent_network_filtered(
                     10,
                     UsageFilter {
-                        from_date: Some("2026-08-12"),
-                        to_date: Some("2026-08-12"),
+                        from_date: Some(&day),
+                        to_date: Some(&day),
                         project: Some("live-project"),
                         account: Some("work"),
                     },
@@ -2827,8 +2904,8 @@ mod tests {
                 .recent_network_filtered(
                     10,
                     UsageFilter {
-                        from_date: Some("2026-08-13"),
-                        to_date: Some("2026-08-13"),
+                        from_date: Some(&next_day),
+                        to_date: Some(&next_day),
                         project: Some("live-project"),
                         account: Some("work"),
                     },
@@ -2841,8 +2918,8 @@ mod tests {
                 .sessions_filtered(
                     10,
                     UsageFilter {
-                        from_date: Some("2026-08-12"),
-                        to_date: Some("2026-08-12"),
+                        from_date: Some(&day),
+                        to_date: Some(&day),
                         project: Some("live-project"),
                         account: Some("work"),
                     },
@@ -2856,8 +2933,8 @@ mod tests {
                 .sessions_filtered(
                     10,
                     UsageFilter {
-                        from_date: Some("2026-08-12"),
-                        to_date: Some("2026-08-12"),
+                        from_date: Some(&day),
+                        to_date: Some(&day),
                         project: Some("other-project"),
                         account: Some("work"),
                     },

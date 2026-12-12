@@ -50,7 +50,7 @@ expected.set("install.ps1", powershellInstaller);
 
 const mismatches = [];
 for (const [relative, content] of expected) {
-  if (read(relative) === content) continue;
+  if (read(relative).replace(/\r\n/g, "\n") === content.replace(/\r\n/g, "\n")) continue;
   mismatches.push(relative);
   if (write) fs.writeFileSync(path.join(root, relative), content);
 }

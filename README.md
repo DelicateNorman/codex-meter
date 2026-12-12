@@ -45,13 +45,17 @@ It is a separate companion application. It does **not** replace or patch the off
 
 The dashboard opens immediately. Live account limits load in the background and replace the loading row automatically when Codex responds.
 
-## macOS desktop app (preview)
+## Desktop app (preview)
 
 Codex Meter now also has a native macOS desktop interface. It uses the system
 WebView through Tauri instead of bundling a browser, and the production DMG is
 about 6 MB. The app and CLI share the same Rust collector, privacy filters,
 pricing catalog, SSH metadata synchronizer, and `~/.codex-meter` database, so
 opening either one preserves the same history.
+
+The desktop app can also be built on Windows using the
+[Windows build instructions](desktop/README.md#develop-and-build-on-windows).
+Windows desktop binaries are not yet published with the preview release.
 
 The desktop app includes live weekly limits; dated Day/Week/Month/All-time
 reports; daily, weekly, and monthly history; project and optional account
@@ -292,9 +296,20 @@ Every metric records its source, confidence, and whether it was estimated. Missi
 
 Pricing is data-driven and versioned in
 [`codex_meter/data/pricing.json`](codex_meter/data/pricing.json). Run
-`codex-meter pricing --update` to download the current catalog; Codex Meter
-verifies its SHA-256 and schema before atomically replacing the local copy. The
-calculator separates regular input, cached reads, cache writes, and output.
+`codex-meter pricing --update` to check the OpenAI, Grok, Gemini and Microsoft
+official pricing sources and update the local catalog. The command reports
+each source's result; unsupported or unavailable prices remain unpriced.
+The project catalog is checksum-verified, and the resulting catalog is validated
+before replacing the local copy. Only unambiguous standard-tier text rates are
+imported; they are API-equivalent estimates, not subscription or provider bills.
+Microsoft Foundry rates use the global token meters listed for East US; models
+without a complete published set of input, cached-input, and output rates remain
+unpriced. Pricing requires a matching recorded model and provider; existing calls
+with missing or incorrect provider metadata may remain unpriced.
+Updates are explicit and use no conversation data. Rates first observed after
+a call are marked as historical estimates. The calculator separates regular
+input, cached reads, cache writes, and output; calls requiring an unavailable
+cache-write rate remain unpriced.
 Reasoning tokens are already part of output and are never charged twice.
 
 Cost coverage is explicit instead of one ambiguous `N/A`: a call can be missing
